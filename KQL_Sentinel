@@ -1,0 +1,69 @@
+// ===========================================================================
+// Sentinel Detection: Agent ID Administrator → Service Principal Takeover for last 30 days
+// Source: Silverfort Research / Scope Overreach (Privilege Escalation)
+// ===========================================================================
+
+let Lookback = 30d;
+
+// Step 1: Agent ID Administrator role assignments
+let AgentRoleAssignments =
+    AuditLogs
+    | where TimeGenerated > ago(Lookback)
+    | where OperationName == "Add member to role"
+    | where TargetResources has "Agent ID Administrator"
+    | project
+        ActorId = tostring(TargetResources[0].id),
+        ActorUPN = tostring(TargetResources[0].userPrincipalName),
+        RoleAssignedAt = TimeGenerated;
+
+// Step 2: Owner added to Service Principal
+let OwnerAdditions =
+    AuditLogs
+    | where TimeGenerated > ago(Lookback)
+    | where OperationName == "Add owner to service principal"
+    | where Result == "success"
+    | mv-expand TargetResource = TargetResources
+    | where tostring(TargetResource.type) == "ServicePrincipal"
+        or tostring(TargetResource["@odata.type"]) == "#microsoft.graph.servicePrincipal"
+    | project
+        TimeGenerated,
+        ActorId   = tostring(InitiatedBy.user.id),
+        ActorUPN  = tostring(InitiatedBy.user.userPrincipalName),
+        ActorIP   = tostring(InitiatedBy.user.ipAddress),
+        TargetSPId   = tostring(TargetResource.id),
+        TargetSPName = tostring(TargetResource.displayName);
+
+// Step 3: Credential additions (takeover confirmation)
+let CredentialAdditions =
+    AuditLogs
+    | where TimeGenerated > ago(Lookback)
+    | where OperationName in (
+        "Add service principal credentials",
+        "Update application – Certificates and secrets management"
+    )
+    | where Result == "success"
+    | mv-expand TargetResource = TargetResources
+    | project
+        CredentialAddedAt = TimeGenerated,
+        ActorId   = tostring(InitiatedBy.user.id),
+        TargetSPId   = tostring(TargetResource.id);
+
+// Correlation
+OwnerAdditions
+| join kind=inner AgentRoleAssignments on ActorId
+| where TimeGenerated >= RoleAssignedAt
+| join kind=leftouter CredentialAdditions on ActorId, TargetSPId
+| extend
+    IsLikelyAgentSP = TargetSPName has_any ("Connector", "Agent", "Proxy", "Bot"),
+    HighRiskAlert = iff(isnotempty(CredentialAddedAt) and not(IsLikelyAgentSP), true, false)
+| project
+    TimeGenerated,
+    ActorUPN,
+    ActorIP,
+    TargetSPName,
+    TargetSPId,
+    RoleAssignedAt,
+    CredentialAddedAt,
+    IsLikelyAgentSP,
+    HighRiskAlert
+| order by HighRiskAlert desc, TimeGenerated desc
